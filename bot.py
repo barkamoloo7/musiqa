@@ -89,18 +89,18 @@ async def search_uzhits(query: str, limit: int = 8) -> list[dict]:
                 try:
                     async with session.get(url) as resp:
                         if resp.status != 200:
+                            logger.warning(f"Uzhits status {resp.status}: {url}")
                             continue
                         html = await resp.text()
-                except Exception:
+                except Exception as req_err:
+                    logger.warning(f"Uzhits so'rov xatosi: {req_err}")
                     continue
 
                 soup = BeautifulSoup(html, "html.parser")
-                # Umumiy DLE / musiqa kartochkalari selektorlari
                 items = soup.select(".track-item, .ftrack, .audio-item, .short, .track")
                 for item in items:
                     dl_link = item.select_one("a[href$='.mp3'], a[download], a.dl-btn, a.download")
                     if not dl_link or not dl_link.get("href"):
-                        # data-url / data-mp3 tekshirish
                         mp3_attr = item.get("data-url") or item.get("data-mp3") or item.get("data-file")
                         if not mp3_attr:
                             continue
@@ -121,7 +121,11 @@ async def search_uzhits(query: str, limit: int = 8) -> list[dict]:
                     artist = artist_el.get_text(" ", strip=True) if artist_el else "Uzhits"
                     duration = dur_el.get_text(strip=True) if dur_el else "--:--"
 
-                    full_title = f"{artist} - {title}" if artist not in ("Uzhits", "") and artist.lower() not in title.lower() else title
+                    full_title = (
+                        f"{artist} - {title}"
+                        if artist not in ("Uzhits", "") and artist.lower() not in title.lower()
+                        else title
+                    )
                     results.append({
                         "url": mp3_url,
                         "title": full_title[:70],
@@ -132,7 +136,6 @@ async def search_uzhits(query: str, limit: int = 8) -> list[dict]:
                     if len(results) >= limit:
                         return results
 
-                # Agar yuqoridagi selektorlar bo'sh qolsa, to'g'ridan-to'g'ri .mp3 havolalarni qidirish
                 if not results:
                     for a in soup.select("a[href*='.mp3']")[:limit]:
                         href = a.get("href", "")
@@ -164,6 +167,7 @@ async def search_hitmos(query: str, limit: int = 8) -> list[dict]:
         async with aiohttp.ClientSession(headers=HEADERS, timeout=timeout) as session:
             async with session.get(url) as resp:
                 if resp.status != 200:
+                    logger.warning(f"Hitmos status {resp.status}")
                     return results
                 html = await resp.text()
         soup = BeautifulSoup(html, "html.parser")
@@ -204,6 +208,7 @@ async def search_muzmo(query: str, limit: int = 5) -> list[dict]:
         async with aiohttp.ClientSession(headers=HEADERS, timeout=timeout) as session:
             async with session.get(url) as resp:
                 if resp.status != 200:
+                    logger.warning(f"Muzmo status {resp.status}")
                     return results
                 html = await resp.text()
         soup = BeautifulSoup(html, "html.parser")
@@ -320,6 +325,20 @@ async def cb_back_start(callback: types.CallbackQuery):
 @dp.message(F.text & ~F.text.startswith("/"))
 async def handle_search(message: types.Message):
     query = message.text.strip()
+
+    # Salomlashish so'zlariga qo'shiq qidirmaslik
+    greetings = [
+        "salom", "assalomu alaykum", "assalom", "privet",
+        "hi", "hello", "qalay", "qalesiz", "qalaysiz",
+    ]
+    if query.lower() in greetings:
+        await message.answer(
+            "👋✨ <b>Va alaykum assalom!</b>\n\n"
+            "Menga biror <b>qo'shiq nomi</b> yoki <b>xonanda ismini</b> yozing, "
+            "darhol topib beraman! 🎧🚀"
+        )
+        return
+
     if len(query) < 2:
         await message.answer("⚠️ Iltimos, kamida 2 ta harf kiriting.")
         return
@@ -331,6 +350,10 @@ async def handle_search(message: types.Message):
         search_uzhits(query, 6),
         search_hitmos(query, 6),
         search_muzmo(query, 4),
+    )
+
+    logger.info(
+        f"Qidiruv: '{query}' | Uzhits: {len(uz_res)} | Hitmos: {len(hm_res)} | Muzmo: {len(mz_res)}"
     )
 
     combined = (uz_res[:5] + hm_res[:5] + mz_res[:3])[:10]
