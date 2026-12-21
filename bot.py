@@ -2,12 +2,14 @@ import asyncio
 import logging
 import os
 import uuid
+import aiohttp  # ✅ YANGILANDI: Cobalt API ga so'rov yuborish uchun qo'shildi
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
     FSInputFile,
+    BufferedInputFile,  # ✅ YANGILANDI: MP3 ni diskka saqlamasdan to'g'ridan-to'g'ri yuborish uchun
 )
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -17,10 +19,15 @@ import yt_dlp
 # ==================== SOZLAMALAR ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "SIZNING_BOT_TOKENINGIZ")
 PORT = int(os.getenv("PORT", 8080))
-DOWNLOAD_DIR = "downloads"
 BANNER_PATH = "banner.png"
 COOKIES_PATH = "cookies.txt"
-os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+
+# ✅ YANGILANDI: Ochiq Cobalt API serverlari ro'yxati (biri ishlamasa, keyingisiga o'tadi)
+COBALT_INSTANCES = [
+    "https://api.cobalt.tools",
+    "https://cobalt-api.kwiatekmini.com",
+    "https://api.cobalt.canine.tools",
+]
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -67,7 +74,7 @@ def get_start_text(user_name: str) -> str:
         f"🔥 <b>Eng tezkor va zamonaviy musiqa botiga xush kelibsiz!</b>\n"
         f"🎧 Menga shunchaki <b>qo'shiq nomi</b> yoki <b>ijrochi ismini</b> yozing — "
         f"bir zumda eng sifatli <b>MP3</b> formatda topib beraman! 🚀\n\n"
-        f"⚡ <i>O'zbek, rus va jahon xitlari • Yuqori sifat • 24/7 ishlaydi</i>\n"
+        f"⚡ <i>O'zbek, rus va jahon xitlari • Cobalt API • 24/7 ishlaydi</i>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"👑 <b>Bot egasi:</b> Muhammadamin\n"
         f"💎 <i>Musiqa olamidan zavq oling!</i>"
@@ -75,7 +82,7 @@ def get_start_text(user_name: str) -> str:
 
 
 def search_youtube(query: str, limit: int = 10) -> list[dict]:
-    """YouTube'dan qo'shiqlarni cookies.txt yordamida tezkor qidirish."""
+    """YouTube'dan qo'shiqlarni tezkor qidirish (qidiruv yt-dlp da qoldi)."""
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
@@ -111,40 +118,52 @@ def search_youtube(query: str, limit: int = 10) -> list[dict]:
     return results
 
 
-def download_audio(video_id: str) -> tuple[str, str, str]:
-    """YouTube'dan qo'shiqni sifatli MP3 formatda yuklab olish."""
-    url = f"https://www.youtube.com/watch?v={video_id}"
-    unique_id = uuid.uuid4().hex[:8]
-    outtmpl = os.path.join(DOWNLOAD_DIR, f"{unique_id}.%(ext)s")
-
-    ydl_opts = {
-        "format": "bestaudio/best",
-        "outtmpl": outtmpl,
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["tv_embedded", "web_safari", "web"]
-            }
-        },
-        "postprocessors": [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }
-        ],
+# ✅ YANGILANDI: Eski yt-dlp download_audio() o'rniga Cobalt API orqali yuklash funksiyasi
+async def download_audio_cobalt(video_id: str) -> bytes:
+    """YouTube videosini Cobalt API orqali MP3 formatida yuklab olish."""
+    youtube_url = f"https://www.youtube.com/watch?v={video_id}"
+    payload = {
+        "url": youtube_url,
+        "downloadMode": "audio",
+        "audioFormat": "mp3",
+        "audioBitrate": "192",
     }
-    if os.path.exists(COOKIES_PATH):
-        ydl_opts["cookiefile"] = COOKIES_PATH
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        title = info.get("title", "Musiqa")
-        uploader = info.get("uploader", "Noma'lum ijrochi")
-        mp3_path = os.path.join(DOWNLOAD_DIR, f"{unique_id}.mp3")
-        return mp3_path, title, uploader
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        last_error = None
+        for base_url in COBALT_INSTANCES:
+            try:
+                logger.info(f"Cobalt orqali yuklanmoqda: {base_url}")
+                async with session.post(f"{base_url}/", json=payload, headers=headers) as resp:
+                    if resp.status != 200:
+                        last_error = f"{base_url} status {resp.status}"
+                        logger.warning(last_error)
+                        continue
+                    data = await resp.json()
+                    dl_url = data.get("url")
+                    if not dl_url:
+                        last_error = f"{base_url} javobida url yo'q: {data}"
+                        logger.warning(last_error)
+                        continue
+
+                # Tayyor MP3 faylni yuklab olish
+                async with session.get(dl_url) as file_resp:
+                    file_resp.raise_for_status()
+                    mp3_bytes = await file_resp.read()
+                    if len(mp3_bytes) > 5000:
+                        logger.info(f"✅ Cobalt muvaffaqiyatli yukladi ({len(mp3_bytes)} bayt)")
+                        return mp3_bytes
+            except Exception as e:
+                last_error = str(e)
+                logger.warning(f"Cobalt xatosi ({base_url}): {e}")
+                continue
+
+    raise RuntimeError(f"Barcha Cobalt serverlari band yoki xato berdi: {last_error}")
 
 
 # ==================== HANDLERLAR ====================
@@ -178,8 +197,8 @@ async def cb_about(callback: types.CallbackQuery):
     cookies_status = "✅ Ulangan" if os.path.exists(COOKIES_PATH) else "⚠️ Ulanmagan"
     text = (
         "🌟 <b>Musiqa Bot haqida:</b>\n\n"
-        "⚡ YouTube'dan tezkor va aniq qidiruv\n"
-        "🎧 Yuqori sifatli <b>MP3 (192kbps)</b> yuklash\n"
+        "⚡ Qidiruv: YouTube (yt-dlp)\n"
+        "🚀 Yuklash: <b>Cobalt API (192kbps MP3)</b>\n"  # ✅ YANGILANDI: Ma'lumot matni yangilandi
         f"🔐 Cookies holati: <b>{cookies_status}</b>\n"
         "🔥 24/7 uzluksiz ishlash\n"
         "━━━━━━━━━━━━━━━━━━\n"
@@ -326,14 +345,14 @@ async def cb_download(callback: types.CallbackQuery):
         f"⬇️ <b>«{selected['title'][:45]}»</b> yuklanmoqda... 🎧✨"
     )
 
-    mp3_path = None
+    # ✅ YANGILANDI: Endi faylni Cobalt API yuklab, BufferedInputFile orqali yuboradi
     try:
-        mp3_path, title, uploader = await asyncio.to_thread(download_audio, video_id)
+        mp3_bytes = await download_audio_cobalt(video_id)
         bot_username = (await bot.get_me()).username
-        audio_file = FSInputFile(mp3_path, filename=f"{title[:50]}.mp3")
+        title = selected["title"]
+        audio_file = BufferedInputFile(mp3_bytes, filename=f"{title[:50]}.mp3")
         caption = (
             f"🎵 <b>{title}</b>\n"
-            f"🎤 <i>{uploader}</i>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
             f"👑 <b>Bot egasi:</b> Muhammadamin\n"
             f"🤖 @{bot_username} ✨"
@@ -341,26 +360,19 @@ async def cb_download(callback: types.CallbackQuery):
         await callback.message.answer_audio(
             audio=audio_file,
             title=title,
-            performer=uploader,
             caption=caption
         )
         await wait_msg.delete()
     except Exception as e:
-        logger.error(f"Yuklash xatosi: {e}")
+        logger.error(f"Yuklash xatosi (Cobalt): {e}")
         await wait_msg.edit_text(
-            "😔 Ushbu qo'shiqni yuklab bo'lmadi. Ro'yxatdan boshqa variantni tanlab ko'ring!"
+            "😔 Ushbu qo'shiqni yuklab bo'lmadi. Birozdan so'ng qayta urinib ko'ring!"
         )
-    finally:
-        if mp3_path and os.path.exists(mp3_path):
-            try:
-                os.remove(mp3_path)
-            except OSError:
-                pass
 
 
 # ==================== RENDER.COM WEB SERVER ====================
 async def health_check(request):
-    status = "cookies OK" if os.path.exists(COOKIES_PATH) else "NO cookies"
+    status = "Cobalt API + cookies OK" if os.path.exists(COOKIES_PATH) else "Cobalt API (NO cookies)"
     return web.Response(text=f"Bot is running 24/7! Owner: Muhammadamin ({status})")
 
 
@@ -378,10 +390,10 @@ async def main():
     if os.path.exists(COOKIES_PATH):
         logger.info("✅ cookies.txt topildi va ulandi!")
     else:
-        logger.warning("⚠️ cookies.txt topilmadi! YouTube cheklov qo'yishi mumkin.")
+        logger.warning("⚠️ cookies.txt topilmadi!")
     await start_web_server()
     await bot.delete_webhook(drop_pending_updates=True)
-    logger.info("Bot polling rejimida ishga tushdi...")
+    logger.info("Bot polling rejimida ishga tushdi (Cobalt API rejimi)...")
     await dp.start_polling(bot)
 
 
