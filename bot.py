@@ -1,388 +1,751 @@
+
 import asyncio
 import logging
 import os
-import uuid
-import aiohttp
+import re
+import tempfile
+from pathlib import Path
+from urllib.parse import urlparse
+from html import escape
+
+import yt_dlp
 from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import CommandStart, Command
-from aiogram.types import (
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
-    FSInputFile,
-    BufferedInputFile,
-)
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    FSInputFile,
+)
 from aiohttp import web
-import yt_dlp
+
 
 # ==================== SOZLAMALAR ====================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "SIZNING_BOT_TOKENINGIZ")
-PORT = int(os.getenv("PORT", 8080))
-BANNER_PATH = "banner.png"
-COOKIES_PATH = "cookies.txt"
 
-# ✅ YANGILANDI: Faqat ishlaydigan asosiy Cobalt API qoldirildi (yopiq domenlar olib tashlandi)
-COBALT_API_URL = "https://api.cobalt.tools/"
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+PORT = int(os.getenv("PORT", "8080"))
+OWNER_NAME = os.getenv("OWNER_NAME", "Bot admin")
+COOKIE_FILE = os.getenv("COOKIE_FILE", "")
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+MAX_UPLOAD_BYTES = 49 * 1024 * 1024
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is required.")
+
+
+# ==================== LOGGING ====================
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+
+logger = logging.getLogger("musiqa_bot")
+
+
+# ==================== BOT ====================
 
 bot = Bot(
     token=BOT_TOKEN,
-    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+    default=DefaultBotProperties(
+        parse_mode=ParseMode.HTML
+    ),
 )
+
 dp = Dispatcher()
 
 SEARCH_CACHE = {}
 
 
+# ==================== PLATFORMS ====================
+
+SUPPORTED_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "youtu.be",
+    "music.youtube.com",
+    "youtube-nocookie.com",
+    "tiktok.com",
+    "www.tiktok.com",
+    "vm.tiktok.com",
+    "vt.tiktok.com",
+    "instagram.com",
+    "www.instagram.com",
+    "m.instagram.com",
+}
+
+
 # ==================== YORDAMCHI FUNKSIYALAR ====================
-def format_duration(seconds: int | None) -> str:
+
+def safe_html(value: str) -> str:
+    return escape(str(value))
+
+
+def format_duration(seconds):
+
     if not seconds:
-        return "0:00"
-    mins, secs = divmod(int(seconds), 60)
-    hours, mins = divmod(mins, 60)
-    if hours > 0:
-        return f"{hours}:{mins:02d}:{secs:02d}"
-    return f"{mins}:{secs:02d}"
+        return "?:??"
+
+    seconds = int(seconds)
+
+    minutes, secs = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+
+    return f"{minutes}:{secs:02d}"
 
 
-def get_start_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="🔍 Qo'shiq qidirish",
-                switch_inline_query_current_chat=""
-            ),
-            InlineKeyboardButton(text="ℹ️ Ma'lumot", callback_data="about_bot"),
-        ],
-        [
-            InlineKeyboardButton(text="📖 Qo'llanma", callback_data="help_bot"),
-        ]
-    ])
+def is_supported_url(value: str) -> bool:
+
+    try:
+        parsed = urlparse(value.strip())
+        host = (parsed.hostname or "").lower()
+
+        return (
+            parsed.scheme in {"http", "https"}
+            and (
+                host in SUPPORTED_HOSTS
+                or any(
+                    host.endswith("." + domain)
+                    for domain in (
+                        "youtube.com",
+                        "tiktok.com",
+                        "instagram.com",
+                    )
+                )
+            )
+        )
+
+    except Exception:
+        return False
 
 
-def get_start_text(user_name: str) -> str:
-    return (
-        f"🎶✨ <b>Assalomu alaykum, {user_name}!</b> ✨🎶\n\n"
-        f"🔥 <b>Eng tezkor va zamonaviy musiqa botiga xush kelibsiz!</b>\n"
-        f"🎧 Menga shunchaki <b>qo'shiq nomi</b> yoki <b>ijrochi ismini</b> yozing — "
-        f"bir zumda eng sifatli <b>MP3</b> formatda topib beraman! 🚀\n\n"
-        f"⚡ <i>O'zbek, rus va jahon xitlari • Cobalt API • 24/7 ishlaydi</i>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"👑 <b>Bot egasi:</b> Muhammadamin\n"
-        f"💎 <i>Musiqa olamidan zavq oling!</i>"
-    )
+# ==================== YT-DLP SOZLAMALARI ====================
 
+def ydl_options(*, flat=False, output_template=None):
 
-def search_youtube(query: str, limit: int = 10) -> list[dict]:
-    """YouTube'dan qo'shiqlarni tezkor qidirish."""
-    ydl_opts = {
+    opts = {
         "quiet": True,
         "no_warnings": True,
-        "extract_flat": True,
-        "skip_download": True,
-        "default_search": f"ytsearch{limit}",
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["tv_embedded", "web_safari", "web"]
-            }
-        },
+        "noplaylist": True,
+        "ignoreerrors": False,
+        "retries": 2,
+        "fragment_retries": 2,
+        "socket_timeout": 20,
     }
-    if os.path.exists(COOKIES_PATH):
-        ydl_opts["cookiefile"] = COOKIES_PATH
+
+    if flat:
+
+        opts.update({
+            "extract_flat": True,
+            "skip_download": True,
+            "default_search": "ytsearch10",
+        })
+
+    if output_template:
+
+        opts["outtmpl"] = output_template
+
+        opts["format"] = "bestaudio/best"
+
+        opts["postprocessors"] = [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }
+        ]
+
+    if COOKIE_FILE and Path(COOKIE_FILE).is_file():
+        opts["cookiefile"] = COOKIE_FILE
+
+    return opts
+
+
+# ==================== YOUTUBE QIDIRUV ====================
+
+def search_youtube(query: str, limit: int = 10):
 
     results = []
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
-        if not info or "entries" not in info:
-            return results
-        for entry in info["entries"]:
-            if not entry:
-                continue
-            video_id = entry.get("id")
-            title = entry.get("title", "Noma'lum qo'shiq")
-            duration = entry.get("duration")
-            if video_id:
-                results.append({
-                    "id": video_id,
-                    "title": title,
-                    "duration": format_duration(duration),
-                })
+
+    opts = ydl_options(flat=True)
+
+    opts["default_search"] = f"ytsearch{limit}"
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+
+        info = ydl.extract_info(
+            f"ytsearch{limit}:{query}",
+            download=False,
+        )
+
+    for entry in (info or {}).get("entries", []):
+
+        if not entry:
+            continue
+
+        video_id = entry.get("id")
+
+        if not video_id:
+            continue
+
+        results.append({
+            "url": entry.get("url") or (
+                f"https://www.youtube.com/watch?v={video_id}"
+            ),
+            "title": entry.get("title") or "Noma'lum qo'shiq",
+            "duration": format_duration(entry.get("duration")),
+        })
+
     return results
 
 
-# ✅ YANGILANDI: Bitta toza Cobalt API so'rovi + 400 xatosining aniq sababini logga chiqarish
-async def download_audio_cobalt(video_id: str) -> bytes:
-    """YouTube videosini Cobalt API orqali MP3 formatida yuklab olish."""
-    youtube_url = f"https://www.youtube.com/watch?v={video_id}"
-    payload = {
-        "url": youtube_url,
-        "downloadMode": "audio",
-        "audioFormat": "mp3",
-        "audioBitrate": "192",
-    }
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0",
-    }
+# ==================== AUDIO YUKLASH ====================
 
-    timeout = aiohttp.ClientTimeout(total=30)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        logger.info(f"Cobalt orqali yuklanmoqda: {COBALT_API_URL}")
-        async with session.post(COBALT_API_URL, json=payload, headers=headers) as resp:
-            if resp.status != 200:
-                err_text = await resp.text()
-                logger.error(f"Cobalt status {resp.status} | Javob: {err_text}")
-                raise RuntimeError(f"Cobalt status {resp.status}: {err_text[:150]}")
+def download_audio(source: str, directory: str):
 
-            data = await resp.json()
-            dl_url = data.get("url")
-            if not dl_url:
-                logger.error(f"Cobalt javobida url yo'q: {data}")
-                raise RuntimeError(f"Cobalt javobida url yo'q: {str(data)[:150]}")
+    output_template = str(
+        Path(directory) / "%(title).100B-%(id)s.%(ext)s"
+    )
 
-        async with session.get(dl_url) as file_resp:
-            file_resp.raise_for_status()
-            mp3_bytes = await file_resp.read()
-            if len(mp3_bytes) < 5000:
-                raise RuntimeError("Yuklangan fayl juda kichik (MP3 emas).")
-            logger.info(f"✅ Cobalt yukladi: {len(mp3_bytes)} bayt")
-            return mp3_bytes
+    opts = ydl_options(
+        output_template=output_template
+    )
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+
+        info = ydl.extract_info(
+            source,
+            download=True,
+        )
+
+        prepared = ydl.prepare_filename(info)
+
+        mp3_path = str(
+            Path(prepared).with_suffix(".mp3")
+        )
+
+        if not Path(mp3_path).is_file():
+
+            candidates = list(
+                Path(directory).glob("*.mp3")
+            )
+
+            if candidates:
+                mp3_path = str(candidates[0])
+
+        if not Path(mp3_path).is_file():
+
+            raise RuntimeError(
+                "MP3 fayl yaratilmadi. FFmpeg o'rnatilganini tekshiring."
+            )
+
+        title = info.get("title") or "audio"
+
+        return mp3_path, title
 
 
-# ==================== HANDLERLAR ====================
+# ==================== TUGMALAR ====================
+
+def start_keyboard():
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔍 Qo'shiq qidirish",
+                    switch_inline_query_current_chat="",
+                ),
+                InlineKeyboardButton(
+                    text="ℹ️ Ma'lumot",
+                    callback_data="about",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📖 Qo'llanma",
+                    callback_data="help",
+                )
+            ],
+        ]
+    )
+
+
+# ==================== START MATNI ====================
+
+def start_text(name: str):
+
+    return (
+        f"🎶 <b>Assalomu alaykum, {safe_html(name)}!</b>\n\n"
+
+        "🔥 <b>Musiqa botiga xush kelibsiz!</b>\n\n"
+
+        "Menga qo'shiq nomi yoki ijrochi ismini yuboring.\n\n"
+
+        "Yoki quyidagi platformalardan havola yuboring:\n"
+
+        "▶️ YouTube\n"
+        "🎵 TikTok\n"
+        "📸 Instagram\n\n"
+
+        "🎧 Audio MP3 192 kbps formatida yuboriladi "
+        "(manba va FFmpeg imkon bersa).\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n"
+
+        f"👑 <b>Bot egasi:</b> {safe_html(OWNER_NAME)}"
+    )
+
+
+# ==================== START HANDLER ====================
+
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
-    user_name = message.from_user.first_name
-    text = get_start_text(user_name)
-    kb = get_start_keyboard()
 
-    if os.path.exists(BANNER_PATH):
-        photo = FSInputFile(BANNER_PATH)
-        await message.answer_photo(photo=photo, caption=text, reply_markup=kb)
-    else:
-        await message.answer(text, reply_markup=kb)
+    name = (
+        message.from_user.first_name
+        if message.from_user
+        else "Do'stim"
+    )
 
+    await message.answer(
+        start_text(name),
+        reply_markup=start_keyboard(),
+    )
+
+
+# ==================== HELP ====================
 
 @dp.message(Command("help"))
 async def cmd_help(message: types.Message):
-    text = (
-        "📖✨ <b>Botdan foydalanish qo'llanmasi:</b>\n\n"
-        "1️⃣ Istalgan qo'shiq yoki xonanda nomini yozing ✍️\n"
-        "2️⃣ Chiqqan 10 ta natijadan kerakli raqamni bosing 🔢\n"
-        "3️⃣ Bot sizga sifatli <b>MP3</b> formatda darhol yuboradi! 🎵\n\n"
-        "👑 <b>Bot egasi:</b> Muhammadamin"
+
+    await message.answer(
+        "📖 <b>Qo'llanma</b>\n\n"
+
+        "1. Qo'shiq nomi yoki ijrochini yozing.\n"
+        "2. Natijalardan kerakli raqamni tanlang.\n"
+        "3. Yoki YouTube, TikTok yoki Instagram "
+        "havolasini yuboring.\n\n"
+
+        "Faqat o'zingiz yuklashga haqli bo'lgan "
+        "yoki ruxsat berilgan kontentdan foydalaning."
     )
-    await message.answer(text)
 
 
-@dp.callback_query(F.data == "about_bot")
+# ==================== ABOUT ====================
+
+@dp.callback_query(F.data == "about")
 async def cb_about(callback: types.CallbackQuery):
-    cookies_status = "✅ Ulangan" if os.path.exists(COOKIES_PATH) else "⚠️ Ulanmagan"
-    text = (
-        "🌟 <b>Musiqa Bot haqida:</b>\n\n"
-        "⚡ Qidiruv: YouTube (yt-dlp)\n"
-        "🚀 Yuklash: <b>Cobalt API (192kbps MP3)</b>\n"
-        f"🔐 Cookies holati: <b>{cookies_status}</b>\n"
-        "🔥 24/7 uzluksiz ishlash\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "👑 <b>Egasi:</b> Muhammadamin"
-    )
+
     await callback.answer()
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Orqaga", callback_data="back_start")]
-    ])
-    if callback.message.photo:
-        await callback.message.edit_caption(caption=text, reply_markup=kb)
-    else:
-        await callback.message.edit_text(text=text, reply_markup=kb)
+
+    await callback.message.edit_text(
+        "ℹ️ <b>Musiqa bot</b>\n\n"
+
+        "🔎 Qidiruv: YouTube (yt-dlp)\n"
+        "▶️ YouTube havolalari\n"
+        "🎵 TikTok havolalari\n"
+        "📸 Instagram havolalari\n"
+        "🎧 Audio: MP3 192 kbps (FFmpeg orqali)\n\n"
+
+        "Cookie ishlatilsa, u GitHub'ga yuklanmasligi kerak.",
+
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🔙 Orqaga",
+                        callback_data="back",
+                    )
+                ]
+            ]
+        ),
+    )
 
 
-@dp.callback_query(F.data == "help_bot")
+# ==================== HELP CALLBACK ====================
+
+@dp.callback_query(F.data == "help")
 async def cb_help(callback: types.CallbackQuery):
-    text = (
-        "📖✨ <b>Botdan foydalanish qo'llanmasi:</b>\n\n"
-        "1️⃣ Istalgan qo'shiq yoki xonanda nomini yozing ✍️\n"
-        "2️⃣ Chiqqan 10 ta natijadan kerakli raqamni bosing 🔢\n"
-        "3️⃣ Bot sizga sifatli <b>MP3</b> formatda darhol yuboradi! 🎵\n\n"
-        "👑 <b>Bot egasi:</b> Muhammadamin"
-    )
+
     await callback.answer()
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Orqaga", callback_data="back_start")]
-    ])
-    if callback.message.photo:
-        await callback.message.edit_caption(caption=text, reply_markup=kb)
-    else:
-        await callback.message.edit_text(text=text, reply_markup=kb)
 
+    await callback.message.edit_text(
+        "📖 Qo'shiq nomini yuboring yoki "
+        "qo'llab-quvvatlanadigan platforma "
+        "havolasini jo'nating.",
 
-@dp.callback_query(F.data == "back_start")
-async def cb_back_start(callback: types.CallbackQuery):
-    user_name = callback.from_user.first_name
-    text = get_start_text(user_name)
-    kb = get_start_keyboard()
-    await callback.answer()
-    if callback.message.photo:
-        await callback.message.edit_caption(caption=text, reply_markup=kb)
-    else:
-        await callback.message.edit_text(text=text, reply_markup=kb)
-
-
-@dp.message(F.text & ~F.text.startswith("/"))
-async def handle_search(message: types.Message):
-    query = message.text.strip()
-
-    greetings = [
-        "salom", "assalomu alaykum", "assalom", "privet",
-        "hi", "hello", "qalay", "qalesiz", "qalaysiz",
-    ]
-    if query.lower() in greetings:
-        await message.answer(
-            "👋✨ <b>Va alaykum assalom!</b>\n\n"
-            "Menga biror <b>qo'shiq nomi</b> yoki <b>xonanda ismini</b> yozing, "
-            "darhol topib beraman! 🎧🚀"
-        )
-        return
-
-    if len(query) < 2:
-        await message.answer("⚠️ Iltimos, kamida 2 ta harf kiriting.")
-        return
-
-    status_msg = await message.answer(f"🔎 <b>«{query}»</b> bo'yicha qidirilmoqda... ⏳✨")
-
-    try:
-        results = await asyncio.to_thread(search_youtube, query, 10)
-    except Exception as e:
-        logger.error(f"Qidiruv xatosi: {e}")
-        await status_msg.edit_text(
-            "😔 Kechirasiz, qidiruvda xatolik yuz berdi. Birozdan so'ng qayta urinib ko'ring."
-        )
-        return
-
-    if not results:
-        await status_msg.edit_text(
-            f"❌ <b>«{query}»</b> bo'yicha hech qanday qo'shiq topilmadi.\n"
-            f"Boshqa nom bilan urinib ko'ring! 🎶"
-        )
-        return
-
-    search_id = uuid.uuid4().hex[:8]
-    SEARCH_CACHE[search_id] = results
-
-    lines = [f"🎧 <b>«{query}»</b> bo'yicha topilgan qo'shiqlar:\n"]
-    buttons_row1 = []
-    buttons_row2 = []
-
-    for idx, item in enumerate(results, start=1):
-        short_title = item["title"][:44] + ("..." if len(item["title"]) > 44 else "")
-        lines.append(f"<b>{idx}.</b> 🎵 {short_title}  <code>[{item['duration']}]</code>")
-        btn = InlineKeyboardButton(
-            text=f"{idx}",
-            callback_data=f"dl:{search_id}:{idx-1}"
-        )
-        if idx <= 5:
-            buttons_row1.append(btn)
-        else:
-            buttons_row2.append(btn)
-
-    lines.append("\n👇 <i>Yuklab olish uchun raqamni tanlang:</i>")
-    kb_rows = [buttons_row1]
-    if buttons_row2:
-        kb_rows.append(buttons_row2)
-    kb_rows.append([InlineKeyboardButton(text="❌ Yopish", callback_data="close_msg")])
-
-    await status_msg.edit_text(
-        "\n".join(lines),
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows)
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🔙 Orqaga",
+                        callback_data="back",
+                    )
+                ]
+            ]
+        ),
     )
 
 
-@dp.callback_query(F.data == "close_msg")
+# ==================== BACK ====================
+
+@dp.callback_query(F.data == "back")
+async def cb_back(callback: types.CallbackQuery):
+
+    await callback.answer()
+
+    name = (
+        callback.from_user.first_name
+        if callback.from_user
+        else "Do'stim"
+    )
+
+    await callback.message.edit_text(
+        start_text(name),
+        reply_markup=start_keyboard(),
+    )
+
+
+# ==================== CLOSE ====================
+
+@dp.callback_query(F.data == "close")
 async def cb_close(callback: types.CallbackQuery):
-    await callback.answer("Yopildi 👌")
+
+    await callback.answer("Yopildi")
+
     await callback.message.delete()
 
 
-@dp.callback_query(F.data.startswith("dl:"))
-async def cb_download(callback: types.CallbackQuery):
-    parts = callback.data.split(":")
-    if len(parts) != 3:
-        await callback.answer("Xato so'rov!", show_alert=True)
+# ==================== SEARCH ====================
+
+async def run_search(query: str):
+
+    return await asyncio.to_thread(
+        search_youtube,
+        query,
+        10,
+    )
+
+
+@dp.message(F.text & ~F.text.startswith("/"))
+async def handle_text(message: types.Message):
+
+    query = (message.text or "").strip()
+
+    if not query:
         return
 
-    search_id, idx_str = parts[1], parts[2]
-    items = SEARCH_CACHE.get(search_id)
-    if not items:
-        await callback.answer(
-            "⏳ Qidiruv muddati tugagan. Iltimos, qo'shiq nomini qayta yozing!",
-            show_alert=True
+    greetings = {
+        "salom",
+        "assalomu alaykum",
+        "assalom",
+        "hi",
+        "hello",
+        "privet",
+    }
+
+    if query.lower() in greetings:
+
+        await message.answer(
+            "Va alaykum assalom! "
+            "Qo'shiq nomi yoki havola yuboring 🎵"
         )
+
         return
 
-    idx = int(idx_str)
-    selected = items[idx]
-    video_id = selected["id"]
+    # Havola bo'lsa yuklashga yuboramiz
+    if is_supported_url(query):
 
-    await callback.answer("⏳ Yuklanmoqda...")
-    wait_msg = await callback.message.answer(
-        f"⬇️ <b>«{selected['title'][:45]}»</b> yuklanmoqda... 🎧✨"
+        await process_download(
+            message,
+            query,
+        )
+
+        return
+
+    # Boshqa havolalar
+    if re.match(r"^https?://", query, flags=re.I):
+
+        await message.answer(
+            "Bu havola hozircha qo'llab-quvvatlanmaydi. "
+            "YouTube, TikTok yoki Instagram havolasini yuboring."
+        )
+
+        return
+
+    if len(query) < 2:
+
+        await message.answer(
+            "Kamida 2 ta harf kiriting."
+        )
+
+        return
+
+    status = await message.answer(
+        f"🔎 <b>{safe_html(query)}</b> qidirilmoqda..."
     )
 
     try:
-        mp3_bytes = await download_audio_cobalt(video_id)
-        bot_username = (await bot.get_me()).username
-        title = selected["title"]
-        audio_file = BufferedInputFile(mp3_bytes, filename=f"{title[:50]}.mp3")
-        caption = (
-            f"🎵 <b>{title}</b>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"👑 <b>Bot egasi:</b> Muhammadamin\n"
-            f"🤖 @{bot_username} ✨"
+
+        results = await run_search(query)
+
+    except Exception:
+
+        logger.exception("YouTube search failed")
+
+        await status.edit_text(
+            "Qidiruvda xatolik yuz berdi. "
+            "Keyinroq qayta urinib ko'ring."
         )
-        await callback.message.answer_audio(
-            audio=audio_file,
-            title=title,
-            caption=caption
+
+        return
+
+    if not results:
+
+        await status.edit_text(
+            "Hech narsa topilmadi. "
+            "Boshqa nom bilan urinib ko'ring."
         )
-        await wait_msg.delete()
-    except Exception as e:
-        logger.error(f"Yuklash xatosi (Cobalt): {e}")
-        # ✅ YANGILANDI: Xato sababi endi Telegram'da ham qisqa ko'rinadi
-        await wait_msg.edit_text(
-            f"😔 Yuklab bo'lmadi.\n<code>{str(e)[:150]}</code>"
+
+        return
+
+    import secrets
+
+    search_id = secrets.token_hex(4)
+
+    SEARCH_CACHE[search_id] = results
+
+    lines = [
+        f"🎧 <b>{safe_html(query)}</b> bo'yicha natijalar:\n"
+    ]
+
+    buttons = []
+
+    for index, item in enumerate(results):
+
+        lines.append(
+            f"<b>{index + 1}.</b> "
+            f"{safe_html(item['title'][:75])} "
+            f"<code>[{safe_html(item['duration'])}]</code>"
+        )
+
+        buttons.append(
+            InlineKeyboardButton(
+                text=str(index + 1),
+                callback_data=f"dl:{search_id}:{index}",
+            )
+        )
+
+    rows = [
+        buttons[i:i + 5]
+        for i in range(0, len(buttons), 5)
+    ]
+
+    rows.append([
+        InlineKeyboardButton(
+            text="❌ Yopish",
+            callback_data="close",
+        )
+    ])
+
+    await status.edit_text(
+        "\n".join(lines)
+        + "\n\nYuklash uchun raqamni tanlang:",
+
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=rows
+        ),
+    )
+
+
+# ==================== AUDIO YUKLASH HANDLER ====================
+
+async def process_download(
+    message: types.Message,
+    source: str,
+):
+
+    status = await message.answer(
+        "⬇️ Audio yuklanmoqda, biroz kuting..."
+    )
+
+    try:
+
+        with tempfile.TemporaryDirectory(
+            prefix="musiqa_"
+        ) as temp_dir:
+
+            mp3_path, title = await asyncio.to_thread(
+                download_audio,
+                source,
+                temp_dir,
+            )
+
+            file_size = Path(mp3_path).stat().st_size
+
+            if file_size > MAX_UPLOAD_BYTES:
+
+                raise RuntimeError(
+                    "Fayl Telegram bot yuklash limitidan katta."
+                )
+
+            audio = FSInputFile(
+                mp3_path,
+                filename="audio.mp3",
+            )
+
+            await message.answer_audio(
+                audio=audio,
+                title=title[:64],
+                performer="Musiqa bot",
+                caption=(
+                    f"🎵 <b>{safe_html(title[:900])}</b>"
+                ),
+            )
+
+        await status.delete()
+
+    except Exception as exc:
+
+        logger.exception("Audio download failed")
+
+        short_error = safe_html(str(exc)[:350])
+
+        await status.edit_text(
+            "😔 Yuklab bo'lmadi.\n"
+
+            f"<code>{short_error}</code>\n\n"
+
+            "Agar xato davom etsa, Render loglarini tekshiring."
         )
 
 
-# ==================== RENDER.COM WEB SERVER ====================
+# ==================== SEARCH NATIJASINI YUKLASH ====================
+
+@dp.callback_query(F.data.startswith("dl:"))
+async def cb_download(callback: types.CallbackQuery):
+
+    parts = callback.data.split(":")
+
+    if len(parts) != 3:
+
+        await callback.answer(
+            "Noto'g'ri so'rov",
+            show_alert=True,
+        )
+
+        return
+
+    items = SEARCH_CACHE.get(parts[1])
+
+    if not items:
+
+        await callback.answer(
+            "Qidiruv eskirgan. Qo'shiqni qayta qidiring.",
+            show_alert=True,
+        )
+
+        return
+
+    try:
+
+        index = int(parts[2])
+
+        selected = items[index]
+
+    except (ValueError, IndexError):
+
+        await callback.answer(
+            "Natija topilmadi",
+            show_alert=True,
+        )
+
+        return
+
+    await callback.answer("Yuklanmoqda...")
+
+    await process_download(
+        callback.message,
+        selected["url"],
+    )
+
+
+# ==================== RENDER WEB SERVER ====================
+
 async def health_check(request):
-    status = "Cobalt API + cookies OK" if os.path.exists(COOKIES_PATH) else "Cobalt API (NO cookies)"
-    return web.Response(text=f"Bot is running 24/7! Owner: Muhammadamin ({status})")
+
+    return web.Response(
+        text="Musiqa bot is running."
+    )
 
 
 async def start_web_server():
-    app = web.Application()
-    app.router.add_get("/", health_check)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
-    await site.start()
-    logger.info(f"Web server {PORT} portda ishga tushdi.")
 
+    app = web.Application()
+
+    app.router.add_get(
+        "/",
+        health_check,
+    )
+
+    runner = web.AppRunner(app)
+
+    await runner.setup()
+
+    site = web.TCPSite(
+        runner,
+        "0.0.0.0",
+        PORT,
+    )
+
+    await site.start()
+
+    logger.info(
+        "Health server started on port %s",
+        PORT,
+    )
+
+
+# ==================== MAIN ====================
 
 async def main():
-    if os.path.exists(COOKIES_PATH):
-        logger.info("✅ cookies.txt topildi va ulandi!")
+
+    if COOKIE_FILE and Path(COOKIE_FILE).is_file():
+
+        logger.info(
+            "Optional cookie file found."
+        )
+
     else:
-        logger.warning("⚠️ cookies.txt topilmadi!")
+
+        logger.info(
+            "No cookie file configured; continuing without cookies."
+        )
+
     await start_web_server()
-    await bot.delete_webhook(drop_pending_updates=True)
-    logger.info("Bot polling rejimida ishga tushdi (Cobalt API)...")
-    await dp.start_polling(bot)
+
+    await bot.delete_webhook(
+        drop_pending_updates=True
+    )
+
+    logger.info(
+        "Bot polling started."
+    )
+
+    try:
+
+        await dp.start_polling(bot)
+
+    finally:
+
+        await bot.session.close()
 
 
 if __name__ == "__main__":
+
     asyncio.run(main())
