@@ -17,21 +17,19 @@ from aiogram.types import (
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiohttp import web
-import yt_dlp
 
 # ==================== SOZLAMALAR ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "SIZNING_BOT_TOKENINGIZ")
 PORT = int(os.getenv("PORT", 8080))
-DOWNLOAD_DIR = "downloads"
 BANNER_PATH = "banner.png"
-os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
-    )
+    ),
+    "Accept-Language": "uz,ru;q=0.9,en;q=0.8",
 }
 
 logging.basicConfig(level=logging.INFO)
@@ -47,17 +45,7 @@ dp = Dispatcher()
 SEARCH_CACHE = {}
 
 
-# ==================== YORDAMCHI FUNKSIYALAR ====================
-def format_duration(seconds: int | None) -> str:
-    if not seconds:
-        return "0:00"
-    mins, secs = divmod(int(seconds), 60)
-    hours, mins = divmod(mins, 60)
-    if hours > 0:
-        return f"{hours}:{mins:02d}:{secs:02d}"
-    return f"{mins}:{secs:02d}"
-
-
+# ==================== DIZAYN VA TUGMALAR ====================
 def get_start_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -79,14 +67,94 @@ def get_start_text(user_name: str) -> str:
         f"🔥 <b>Eng tezkor va zamonaviy musiqa botiga xush kelibsiz!</b>\n"
         f"🎧 Menga shunchaki <b>qo'shiq nomi</b> yoki <b>ijrochi ismini</b> yozing — "
         f"bir zumda eng sifatli <b>MP3</b> formatda topib beraman! 🚀\n\n"
-        f"⚡ <i>Tezkor qidiruv • Yuqori sifat • 24/7 ishlaydi</i>\n"
+        f"⚡ <i>O'zbek, rus va jahon xitlari • DRM'siz • 24/7 ishlaydi</i>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"👑 <b>Bot egasi:</b> Muhammadamin\n"
         f"💎 <i>Musiqa olamidan zavq oling!</i>"
     )
 
 
-# ---------- 1. HITMOS (Asosiy, DRM'siz va eng tez MP3 manba) ----------
+# ==================== 1. UZHITS.NET (O'zbekcha xitlar) ====================
+async def search_uzhits(query: str, limit: int = 8) -> list[dict]:
+    results = []
+    encoded = urllib.parse.quote(query)
+    urls = [
+        f"https://uzhits.net/index.php?do=search&subaction=search&story={encoded}",
+        f"https://uzhits.net/search/{encoded}/",
+    ]
+    timeout = aiohttp.ClientTimeout(total=10)
+    try:
+        async with aiohttp.ClientSession(headers=HEADERS, timeout=timeout) as session:
+            for url in urls:
+                try:
+                    async with session.get(url) as resp:
+                        if resp.status != 200:
+                            continue
+                        html = await resp.text()
+                except Exception:
+                    continue
+
+                soup = BeautifulSoup(html, "html.parser")
+                # Umumiy DLE / musiqa kartochkalari selektorlari
+                items = soup.select(".track-item, .ftrack, .audio-item, .short, .track")
+                for item in items:
+                    dl_link = item.select_one("a[href$='.mp3'], a[download], a.dl-btn, a.download")
+                    if not dl_link or not dl_link.get("href"):
+                        # data-url / data-mp3 tekshirish
+                        mp3_attr = item.get("data-url") or item.get("data-mp3") or item.get("data-file")
+                        if not mp3_attr:
+                            continue
+                        mp3_url = mp3_attr
+                    else:
+                        mp3_url = dl_link["href"]
+
+                    if mp3_url.startswith("/"):
+                        mp3_url = "https://uzhits.net" + mp3_url
+                    elif not mp3_url.startswith("http"):
+                        continue
+
+                    title_el = item.select_one(".track-title, .title, .ftitle, h2, h3, a.title")
+                    artist_el = item.select_one(".track-artist, .artist, .fartist")
+                    dur_el = item.select_one(".track-time, .duration, .time")
+
+                    title = title_el.get_text(" ", strip=True) if title_el else "O'zbekcha musiqa"
+                    artist = artist_el.get_text(" ", strip=True) if artist_el else "Uzhits"
+                    duration = dur_el.get_text(strip=True) if dur_el else "--:--"
+
+                    full_title = f"{artist} - {title}" if artist not in ("Uzhits", "") and artist.lower() not in title.lower() else title
+                    results.append({
+                        "url": mp3_url,
+                        "title": full_title[:70],
+                        "artist": artist,
+                        "duration": duration,
+                        "badge": "🇺🇿",
+                    })
+                    if len(results) >= limit:
+                        return results
+
+                # Agar yuqoridagi selektorlar bo'sh qolsa, to'g'ridan-to'g'ri .mp3 havolalarni qidirish
+                if not results:
+                    for a in soup.select("a[href*='.mp3']")[:limit]:
+                        href = a.get("href", "")
+                        if href.startswith("/"):
+                            href = "https://uzhits.net" + href
+                        text = a.get_text(" ", strip=True) or "Musiqa"
+                        if href.startswith("http"):
+                            results.append({
+                                "url": href,
+                                "title": text[:65],
+                                "artist": "Uzhits",
+                                "duration": "--:--",
+                                "badge": "🇺🇿",
+                            })
+                if results:
+                    return results
+    except Exception as e:
+        logger.warning(f"Uzhits qidiruv xatosi: {e}")
+    return results
+
+
+# ==================== 2. HITMOS (Rus, jahon va o'zbek xitlari) ====================
 async def search_hitmos(query: str, limit: int = 8) -> list[dict]:
     results = []
     encoded = urllib.parse.quote(query)
@@ -115,18 +183,18 @@ async def search_hitmos(query: str, limit: int = 8) -> list[dict]:
             mp3_url = dl_btn["href"]
 
             results.append({
-                "source": "direct_mp3",
                 "url": mp3_url,
                 "title": f"{artist} - {title}",
                 "artist": artist,
                 "duration": duration,
+                "badge": "⚡",
             })
     except Exception as e:
         logger.warning(f"Hitmos qidiruv xatosi: {e}")
     return results
 
 
-# ---------- 2. MUZMO (Zaxira, DRM'siz MP3 manba) ----------
+# ==================== 3. MUZMO (Zaxira manba) ====================
 async def search_muzmo(query: str, limit: int = 5) -> list[dict]:
     results = []
     encoded = urllib.parse.quote(query)
@@ -148,81 +216,27 @@ async def search_muzmo(query: str, limit: int = 5) -> list[dict]:
             track_id = match.group(1)
             dl_url = f"https://muzmo.cc/get_music?id={track_id}"
             results.append({
-                "source": "direct_mp3",
                 "url": dl_url,
                 "title": text[:60] if text else "Musiqa",
                 "artist": "Muzmo",
                 "duration": "--:--",
+                "badge": "🎵",
             })
     except Exception as e:
         logger.warning(f"Muzmo qidiruv xatosi: {e}")
     return results
 
 
-# ---------- 3. SOUNDCLOUD (Qo'shimcha manba, DRM fallback bilan) ----------
-def search_soundcloud(query: str, limit: int = 5) -> list[dict]:
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": True,
-        "skip_download": True,
-    }
-    results = []
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
-            if not info or "entries" not in info:
-                return results
-            for entry in info["entries"]:
-                if not entry:
-                    continue
-                track_url = entry.get("url") or entry.get("webpage_url")
-                title = entry.get("title", "Noma'lum qo'shiq")
-                duration = entry.get("duration")
-                if track_url:
-                    results.append({
-                        "source": "soundcloud",
-                        "url": track_url,
-                        "title": title,
-                        "artist": entry.get("uploader", "SoundCloud"),
-                        "duration": format_duration(duration),
-                    })
-    except Exception as e:
-        logger.warning(f"SoundCloud qidiruv xatosi: {e}")
-    return results
-
-
-def download_from_soundcloud(track_url: str) -> tuple[str, str, str]:
-    unique_id = uuid.uuid4().hex[:8]
-    outtmpl = os.path.join(DOWNLOAD_DIR, f"{unique_id}.%(ext)s")
-    ydl_opts = {
-        "format": "bestaudio/best",
-        "outtmpl": outtmpl,
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "postprocessors": [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }
-        ],
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(track_url, download=True)
-        title = info.get("title", "Musiqa")
-        uploader = info.get("uploader", "Noma'lum ijrochi")
-        mp3_path = os.path.join(DOWNLOAD_DIR, f"{unique_id}.mp3")
-        return mp3_path, title, uploader
-
-
+# ==================== TO'G'RIDAN-TO'G'RI MP3 YUKLASH ====================
 async def download_direct_mp3(url: str) -> bytes:
     timeout = aiohttp.ClientTimeout(total=25)
     async with aiohttp.ClientSession(headers=HEADERS, timeout=timeout) as session:
         async with session.get(url, allow_redirects=True) as resp:
             resp.raise_for_status()
-            return await resp.read()
+            data = await resp.read()
+            if len(data) < 5000:
+                raise ValueError("Yuklangan fayl haqiqiy MP3 emas (juda kichik).")
+            return data
 
 
 # ==================== HANDLERLAR ====================
@@ -255,28 +269,21 @@ async def cmd_help(message: types.Message):
 async def cb_about(callback: types.CallbackQuery):
     text = (
         "🌟 <b>Musiqa Bot haqida:</b>\n\n"
-        "⚡ <b>Hitmos + Muzmo + SoundCloud</b> kuchli qidiruv\n"
-        "🎧 Yuqori sifatli <b>MP3</b> yuklash\n"
-        "🛡️ Avtomatik zaxira tizimi (DRM'siz)\n"
-        "🔥 24/7 uzluksiz ishlash\n"
+        "🇺🇿 <b>Uzhits</b> — o'zbekcha xitlar\n"
+        "⚡ <b>Hitmos</b> — ruscha va jahon xitlari\n"
+        "🎵 <b>Muzmo</b> — tezkor zaxira baza\n"
+        "🛡️ DRM'siz va YouTube'siz — 24/7 barqaror!\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "👑 <b>Egasi:</b> Muhammadamin"
     )
     await callback.answer()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Orqaga", callback_data="back_start")]
+    ])
     if callback.message.photo:
-        await callback.message.edit_caption(
-            caption=text,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🔙 Orqaga", callback_data="back_start")]
-            ])
-        )
+        await callback.message.edit_caption(caption=text, reply_markup=kb)
     else:
-        await callback.message.edit_text(
-            text=text,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🔙 Orqaga", callback_data="back_start")]
-            ])
-        )
+        await callback.message.edit_text(text=text, reply_markup=kb)
 
 
 @dp.callback_query(F.data == "help_bot")
@@ -289,20 +296,13 @@ async def cb_help(callback: types.CallbackQuery):
         "👑 <b>Bot egasi:</b> Muhammadamin"
     )
     await callback.answer()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Orqaga", callback_data="back_start")]
+    ])
     if callback.message.photo:
-        await callback.message.edit_caption(
-            caption=text,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🔙 Orqaga", callback_data="back_start")]
-            ])
-        )
+        await callback.message.edit_caption(caption=text, reply_markup=kb)
     else:
-        await callback.message.edit_text(
-            text=text,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🔙 Orqaga", callback_data="back_start")]
-            ])
-        )
+        await callback.message.edit_text(text=text, reply_markup=kb)
 
 
 @dp.callback_query(F.data == "back_start")
@@ -326,19 +326,19 @@ async def handle_search(message: types.Message):
 
     status_msg = await message.answer(f"🔎 <b>«{query}»</b> bo'yicha qidirilmoqda... ⏳✨")
 
-    hm_task = search_hitmos(query, 7)
-    mz_task = search_muzmo(query, 4)
-    sc_task = asyncio.to_thread(search_soundcloud, query, 4)
+    # Uchta DRM'siz saytdan parallel qidirish
+    uz_res, hm_res, mz_res = await asyncio.gather(
+        search_uzhits(query, 6),
+        search_hitmos(query, 6),
+        search_muzmo(query, 4),
+    )
 
-    hm_res, mz_res, sc_res = await asyncio.gather(hm_task, mz_task, sc_task)
-
-    # Avval DRM'siz va tezkor Hitmos + Muzmo, oxirida SoundCloud
-    combined = (hm_res[:6] + mz_res[:2] + sc_res[:2])[:10]
+    combined = (uz_res[:5] + hm_res[:5] + mz_res[:3])[:10]
 
     if not combined:
         await status_msg.edit_text(
             f"😔 <b>«{query}»</b> bo'yicha hech qanday qo'shiq topilmadi.\n"
-            f"Boshqa nom bilan urinib ko'ring! 🎶"
+            f"Boshqa nom bilan (masalan, faqat xonanda ismini) urinib ko'ring! 🎶"
         )
         return
 
@@ -351,7 +351,7 @@ async def handle_search(message: types.Message):
 
     for idx, item in enumerate(combined, start=1):
         short_title = item["title"][:44] + ("..." if len(item["title"]) > 44 else "")
-        badge = "⚡" if item["source"] == "direct_mp3" else "☁️"
+        badge = item.get("badge", "⚡")
         lines.append(f"<b>{idx}.</b> {badge} {short_title}  <code>[{item['duration']}]</code>")
         btn = InlineKeyboardButton(
             text=f"{idx}",
@@ -404,32 +404,12 @@ async def cb_download(callback: types.CallbackQuery):
         f"⬇️ <b>«{selected['title'][:45]}»</b> yuklanmoqda... 🎧✨"
     )
 
-    mp3_path = None
     try:
         bot_username = (await bot.get_me()).username
-        if selected["source"] == "soundcloud":
-            try:
-                mp3_path, title, uploader = await asyncio.to_thread(
-                    download_from_soundcloud, selected["url"]
-                )
-                audio_file = FSInputFile(mp3_path, filename=f"{title[:50]}.mp3")
-            except Exception as sc_err:
-                if "DRM" in str(sc_err):
-                    logger.warning("SoundCloud DRM! Hitmos'dan zaxira qidirilmoqda...")
-                    hm_fallback = await search_hitmos(selected["title"], limit=1)
-                    if not hm_fallback:
-                        raise sc_err
-                    mp3_bytes = await download_direct_mp3(hm_fallback[0]["url"])
-                    title = hm_fallback[0]["title"]
-                    uploader = hm_fallback[0]["artist"]
-                    audio_file = BufferedInputFile(mp3_bytes, filename=f"{title[:50]}.mp3")
-                else:
-                    raise sc_err
-        else:
-            mp3_bytes = await download_direct_mp3(selected["url"])
-            title = selected["title"]
-            uploader = selected["artist"]
-            audio_file = BufferedInputFile(mp3_bytes, filename=f"{title[:50]}.mp3")
+        mp3_bytes = await download_direct_mp3(selected["url"])
+        title = selected["title"]
+        uploader = selected["artist"]
+        audio_file = BufferedInputFile(mp3_bytes, filename=f"{title[:50]}.mp3")
 
         caption = (
             f"🎵 <b>{title}</b>\n"
@@ -446,16 +426,10 @@ async def cb_download(callback: types.CallbackQuery):
         )
         await wait_msg.delete()
     except Exception as e:
-        logger.error(f"Yuklash xatosi: {e}")
+        logger.error(f"Yuklash xatosi ({selected['url']}): {e}")
         await wait_msg.edit_text(
-            "😔 Ushbu qo'shiqni yuklab bo'lmadi. Ro'yxatdan boshqa variantni (⚡) tanlab ko'ring!"
+            "😔 Ushbu variantni yuklab bo'lmadi. Ro'yxatdan boshqa raqamni tanlab ko'ring!"
         )
-    finally:
-        if mp3_path and os.path.exists(mp3_path):
-            try:
-                os.remove(mp3_path)
-            except OSError:
-                pass
 
 
 # ==================== RENDER.COM WEB SERVER ====================
