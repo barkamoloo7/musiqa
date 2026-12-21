@@ -1,36 +1,26 @@
 import asyncio
 import logging
 import os
-import re
 import uuid
-import urllib.parse
-import aiohttp
-from bs4 import BeautifulSoup
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
     FSInputFile,
-    BufferedInputFile,
 )
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiohttp import web
+import yt_dlp
 
 # ==================== SOZLAMALAR ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "SIZNING_BOT_TOKENINGIZ")
 PORT = int(os.getenv("PORT", 8080))
+DOWNLOAD_DIR = "downloads"
 BANNER_PATH = "banner.png"
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "uz,ru;q=0.9,en;q=0.8",
-}
+COOKIES_PATH = "cookies.txt"
+os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -45,7 +35,17 @@ dp = Dispatcher()
 SEARCH_CACHE = {}
 
 
-# ==================== DIZAYN VA TUGMALAR ====================
+# ==================== YORDAMCHI FUNKSIYALAR ====================
+def format_duration(seconds: int | None) -> str:
+    if not seconds:
+        return "0:00"
+    mins, secs = divmod(int(seconds), 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins}:{secs:02d}"
+
+
 def get_start_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -67,181 +67,84 @@ def get_start_text(user_name: str) -> str:
         f"🔥 <b>Eng tezkor va zamonaviy musiqa botiga xush kelibsiz!</b>\n"
         f"🎧 Menga shunchaki <b>qo'shiq nomi</b> yoki <b>ijrochi ismini</b> yozing — "
         f"bir zumda eng sifatli <b>MP3</b> formatda topib beraman! 🚀\n\n"
-        f"⚡ <i>O'zbek, rus va jahon xitlari • DRM'siz • 24/7 ishlaydi</i>\n"
+        f"⚡ <i>O'zbek, rus va jahon xitlari • Yuqori sifat • 24/7 ishlaydi</i>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"👑 <b>Bot egasi:</b> Muhammadamin\n"
         f"💎 <i>Musiqa olamidan zavq oling!</i>"
     )
 
 
-# ==================== 1. UZHITS.NET (O'zbekcha xitlar) ====================
-async def search_uzhits(query: str, limit: int = 8) -> list[dict]:
+def search_youtube(query: str, limit: int = 10) -> list[dict]:
+    """YouTube'dan qo'shiqlarni cookies.txt yordamida tezkor qidirish."""
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "skip_download": True,
+        "default_search": f"ytsearch{limit}",
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "web"]
+            }
+        },
+    }
+    if os.path.exists(COOKIES_PATH):
+        ydl_opts["cookiefile"] = COOKIES_PATH
+
     results = []
-    encoded = urllib.parse.quote(query)
-    urls = [
-        f"https://uzhits.net/index.php?do=search&subaction=search&story={encoded}",
-        f"https://uzhits.net/search/{encoded}/",
-    ]
-    timeout = aiohttp.ClientTimeout(total=10)
-    try:
-        async with aiohttp.ClientSession(headers=HEADERS, timeout=timeout) as session:
-            for url in urls:
-                try:
-                    async with session.get(url) as resp:
-                        if resp.status != 200:
-                            logger.warning(f"Uzhits status {resp.status}: {url}")
-                            continue
-                        html = await resp.text()
-                except Exception as req_err:
-                    logger.warning(f"Uzhits so'rov xatosi: {req_err}")
-                    continue
-
-                soup = BeautifulSoup(html, "html.parser")
-                items = soup.select(".track-item, .ftrack, .audio-item, .short, .track")
-                for item in items:
-                    dl_link = item.select_one("a[href$='.mp3'], a[download], a.dl-btn, a.download")
-                    if not dl_link or not dl_link.get("href"):
-                        mp3_attr = item.get("data-url") or item.get("data-mp3") or item.get("data-file")
-                        if not mp3_attr:
-                            continue
-                        mp3_url = mp3_attr
-                    else:
-                        mp3_url = dl_link["href"]
-
-                    if mp3_url.startswith("/"):
-                        mp3_url = "https://uzhits.net" + mp3_url
-                    elif not mp3_url.startswith("http"):
-                        continue
-
-                    title_el = item.select_one(".track-title, .title, .ftitle, h2, h3, a.title")
-                    artist_el = item.select_one(".track-artist, .artist, .fartist")
-                    dur_el = item.select_one(".track-time, .duration, .time")
-
-                    title = title_el.get_text(" ", strip=True) if title_el else "O'zbekcha musiqa"
-                    artist = artist_el.get_text(" ", strip=True) if artist_el else "Uzhits"
-                    duration = dur_el.get_text(strip=True) if dur_el else "--:--"
-
-                    full_title = (
-                        f"{artist} - {title}"
-                        if artist not in ("Uzhits", "") and artist.lower() not in title.lower()
-                        else title
-                    )
-                    results.append({
-                        "url": mp3_url,
-                        "title": full_title[:70],
-                        "artist": artist,
-                        "duration": duration,
-                        "badge": "🇺🇿",
-                    })
-                    if len(results) >= limit:
-                        return results
-
-                if not results:
-                    for a in soup.select("a[href*='.mp3']")[:limit]:
-                        href = a.get("href", "")
-                        if href.startswith("/"):
-                            href = "https://uzhits.net" + href
-                        text = a.get_text(" ", strip=True) or "Musiqa"
-                        if href.startswith("http"):
-                            results.append({
-                                "url": href,
-                                "title": text[:65],
-                                "artist": "Uzhits",
-                                "duration": "--:--",
-                                "badge": "🇺🇿",
-                            })
-                if results:
-                    return results
-    except Exception as e:
-        logger.warning(f"Uzhits qidiruv xatosi: {e}")
-    return results
-
-
-# ==================== 2. HITMOS (Rus, jahon va o'zbek xitlari) ====================
-async def search_hitmos(query: str, limit: int = 8) -> list[dict]:
-    results = []
-    encoded = urllib.parse.quote(query)
-    url = f"https://rus.hitmotop.com/search?q={encoded}"
-    try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(headers=HEADERS, timeout=timeout) as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    logger.warning(f"Hitmos status {resp.status}")
-                    return results
-                html = await resp.text()
-        soup = BeautifulSoup(html, "html.parser")
-        tracks = soup.select("li.tracks__item")
-        for track in tracks[:limit]:
-            title_el = track.select_one(".track__title")
-            artist_el = track.select_one(".track__desc")
-            duration_el = track.select_one(".track__fulltime")
-            dl_btn = track.select_one("a.track__download-btn")
-
-            if not dl_btn or not dl_btn.get("href"):
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+        if not info or "entries" not in info:
+            return results
+        for entry in info["entries"]:
+            if not entry:
                 continue
-
-            title = title_el.get_text(strip=True) if title_el else "Musiqa"
-            artist = artist_el.get_text(strip=True) if artist_el else "Noma'lum"
-            duration = duration_el.get_text(strip=True) if duration_el else "0:00"
-            mp3_url = dl_btn["href"]
-
-            results.append({
-                "url": mp3_url,
-                "title": f"{artist} - {title}",
-                "artist": artist,
-                "duration": duration,
-                "badge": "⚡",
-            })
-    except Exception as e:
-        logger.warning(f"Hitmos qidiruv xatosi: {e}")
+            video_id = entry.get("id")
+            title = entry.get("title", "Noma'lum qo'shiq")
+            duration = entry.get("duration")
+            if video_id:
+                results.append({
+                    "id": video_id,
+                    "title": title,
+                    "duration": format_duration(duration),
+                })
     return results
 
 
-# ==================== 3. MUZMO (Zaxira manba) ====================
-async def search_muzmo(query: str, limit: int = 5) -> list[dict]:
-    results = []
-    encoded = urllib.parse.quote(query)
-    url = f"https://muzmo.cc/search?q={encoded}"
-    try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(headers=HEADERS, timeout=timeout) as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    logger.warning(f"Muzmo status {resp.status}")
-                    return results
-                html = await resp.text()
-        soup = BeautifulSoup(html, "html.parser")
-        for item in soup.select("a[href*='/info?id=']")[:limit]:
-            text = item.get_text(" ", strip=True)
-            href = item.get("href", "")
-            match = re.search(r"id=(\d+)", href)
-            if not match:
-                continue
-            track_id = match.group(1)
-            dl_url = f"https://muzmo.cc/get_music?id={track_id}"
-            results.append({
-                "url": dl_url,
-                "title": text[:60] if text else "Musiqa",
-                "artist": "Muzmo",
-                "duration": "--:--",
-                "badge": "🎵",
-            })
-    except Exception as e:
-        logger.warning(f"Muzmo qidiruv xatosi: {e}")
-    return results
+def download_audio(video_id: str) -> tuple[str, str, str]:
+    """YouTube'dan qo'shiqni sifatli MP3 formatda yuklab olish."""
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    unique_id = uuid.uuid4().hex[:8]
+    outtmpl = os.path.join(DOWNLOAD_DIR, f"{unique_id}.%(ext)s")
 
+    ydl_opts = {
+        "format": "bestaudio/best",
+        "outtmpl": outtmpl,
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "web"]
+            }
+        },
+        "postprocessors": [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }
+        ],
+    }
+    if os.path.exists(COOKIES_PATH):
+        ydl_opts["cookiefile"] = COOKIES_PATH
 
-# ==================== TO'G'RIDAN-TO'G'RI MP3 YUKLASH ====================
-async def download_direct_mp3(url: str) -> bytes:
-    timeout = aiohttp.ClientTimeout(total=25)
-    async with aiohttp.ClientSession(headers=HEADERS, timeout=timeout) as session:
-        async with session.get(url, allow_redirects=True) as resp:
-            resp.raise_for_status()
-            data = await resp.read()
-            if len(data) < 5000:
-                raise ValueError("Yuklangan fayl haqiqiy MP3 emas (juda kichik).")
-            return data
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        title = info.get("title", "Musiqa")
+        uploader = info.get("uploader", "Noma'lum ijrochi")
+        mp3_path = os.path.join(DOWNLOAD_DIR, f"{unique_id}.mp3")
+        return mp3_path, title, uploader
 
 
 # ==================== HANDLERLAR ====================
@@ -272,12 +175,13 @@ async def cmd_help(message: types.Message):
 
 @dp.callback_query(F.data == "about_bot")
 async def cb_about(callback: types.CallbackQuery):
+    cookies_status = "✅ Ulangan" if os.path.exists(COOKIES_PATH) else "⚠️ Ulanmagan"
     text = (
         "🌟 <b>Musiqa Bot haqida:</b>\n\n"
-        "🇺🇿 <b>Uzhits</b> — o'zbekcha xitlar\n"
-        "⚡ <b>Hitmos</b> — ruscha va jahon xitlari\n"
-        "🎵 <b>Muzmo</b> — tezkor zaxira baza\n"
-        "🛡️ DRM'siz va YouTube'siz — 24/7 barqaror!\n"
+        "⚡ YouTube'dan tezkor va aniq qidiruv\n"
+        "🎧 Yuqori sifatli <b>MP3 (192kbps)</b> yuklash\n"
+        f"🔐 Cookies holati: <b>{cookies_status}</b>\n"
+        "🔥 24/7 uzluksiz ishlash\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "👑 <b>Egasi:</b> Muhammadamin"
     )
@@ -345,37 +249,32 @@ async def handle_search(message: types.Message):
 
     status_msg = await message.answer(f"🔎 <b>«{query}»</b> bo'yicha qidirilmoqda... ⏳✨")
 
-    # Uchta DRM'siz saytdan parallel qidirish
-    uz_res, hm_res, mz_res = await asyncio.gather(
-        search_uzhits(query, 6),
-        search_hitmos(query, 6),
-        search_muzmo(query, 4),
-    )
-
-    logger.info(
-        f"Qidiruv: '{query}' | Uzhits: {len(uz_res)} | Hitmos: {len(hm_res)} | Muzmo: {len(mz_res)}"
-    )
-
-    combined = (uz_res[:5] + hm_res[:5] + mz_res[:3])[:10]
-
-    if not combined:
+    try:
+        results = await asyncio.to_thread(search_youtube, query, 10)
+    except Exception as e:
+        logger.error(f"Qidiruv xatosi: {e}")
         await status_msg.edit_text(
-            f"😔 <b>«{query}»</b> bo'yicha hech qanday qo'shiq topilmadi.\n"
-            f"Boshqa nom bilan (masalan, faqat xonanda ismini) urinib ko'ring! 🎶"
+            "😔 Kechirasiz, qidiruvda xatolik yuz berdi. Birozdan so'ng qayta urinib ko'ring."
+        )
+        return
+
+    if not results:
+        await status_msg.edit_text(
+            f"❌ <b>«{query}»</b> bo'yicha hech qanday qo'shiq topilmadi.\n"
+            f"Boshqa nom bilan urinib ko'ring! 🎶"
         )
         return
 
     search_id = uuid.uuid4().hex[:8]
-    SEARCH_CACHE[search_id] = combined
+    SEARCH_CACHE[search_id] = results
 
     lines = [f"🎧 <b>«{query}»</b> bo'yicha topilgan qo'shiqlar:\n"]
     buttons_row1 = []
     buttons_row2 = []
 
-    for idx, item in enumerate(combined, start=1):
+    for idx, item in enumerate(results, start=1):
         short_title = item["title"][:44] + ("..." if len(item["title"]) > 44 else "")
-        badge = item.get("badge", "⚡")
-        lines.append(f"<b>{idx}.</b> {badge} {short_title}  <code>[{item['duration']}]</code>")
+        lines.append(f"<b>{idx}.</b> 🎵 {short_title}  <code>[{item['duration']}]</code>")
         btn = InlineKeyboardButton(
             text=f"{idx}",
             callback_data=f"dl:{search_id}:{idx-1}"
@@ -421,19 +320,18 @@ async def cb_download(callback: types.CallbackQuery):
 
     idx = int(idx_str)
     selected = items[idx]
+    video_id = selected["id"]
 
     await callback.answer("⏳ Yuklanmoqda...")
     wait_msg = await callback.message.answer(
         f"⬇️ <b>«{selected['title'][:45]}»</b> yuklanmoqda... 🎧✨"
     )
 
+    mp3_path = None
     try:
+        mp3_path, title, uploader = await asyncio.to_thread(download_audio, video_id)
         bot_username = (await bot.get_me()).username
-        mp3_bytes = await download_direct_mp3(selected["url"])
-        title = selected["title"]
-        uploader = selected["artist"]
-        audio_file = BufferedInputFile(mp3_bytes, filename=f"{title[:50]}.mp3")
-
+        audio_file = FSInputFile(mp3_path, filename=f"{title[:50]}.mp3")
         caption = (
             f"🎵 <b>{title}</b>\n"
             f"🎤 <i>{uploader}</i>\n"
@@ -449,15 +347,22 @@ async def cb_download(callback: types.CallbackQuery):
         )
         await wait_msg.delete()
     except Exception as e:
-        logger.error(f"Yuklash xatosi ({selected['url']}): {e}")
+        logger.error(f"Yuklash xatosi: {e}")
         await wait_msg.edit_text(
-            "😔 Ushbu variantni yuklab bo'lmadi. Ro'yxatdan boshqa raqamni tanlab ko'ring!"
+            "😔 Ushbu qo'shiqni yuklab bo'lmadi. Ro'yxatdan boshqa variantni tanlab ko'ring!"
         )
+    finally:
+        if mp3_path and os.path.exists(mp3_path):
+            try:
+                os.remove(mp3_path)
+            except OSError:
+                pass
 
 
 # ==================== RENDER.COM WEB SERVER ====================
 async def health_check(request):
-    return web.Response(text="Bot is running 24/7! Owner: Muhammadamin")
+    status = "cookies OK" if os.path.exists(COOKIES_PATH) else "NO cookies"
+    return web.Response(text=f"Bot is running 24/7! Owner: Muhammadamin ({status})")
 
 
 async def start_web_server():
@@ -471,6 +376,10 @@ async def start_web_server():
 
 
 async def main():
+    if os.path.exists(COOKIES_PATH):
+        logger.info("✅ cookies.txt topildi va ulandi!")
+    else:
+        logger.warning("⚠️ cookies.txt topilmadi! YouTube cheklov qo'yishi mumkin.")
     await start_web_server()
     await bot.delete_webhook(drop_pending_updates=True)
     logger.info("Bot polling rejimida ishga tushdi...")
