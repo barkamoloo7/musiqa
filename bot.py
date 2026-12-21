@@ -84,7 +84,7 @@ def search_youtube(query: str, limit: int = 10) -> list[dict]:
         "default_search": f"ytsearch{limit}",
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "web"]
+                "player_client": ["tv_embedded", "web_safari", "web"]
             }
         },
     }
@@ -125,7 +125,7 @@ def download_audio(video_id: str) -> tuple[str, str, str]:
         "noplaylist": True,
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "web"]
+                "player_client": ["tv_embedded", "web_safari", "web"]
             }
         },
         "postprocessors": [
@@ -230,7 +230,6 @@ async def cb_back_start(callback: types.CallbackQuery):
 async def handle_search(message: types.Message):
     query = message.text.strip()
 
-    # Salomlashish so'zlariga qo'shiq qidirmaslik
     greetings = [
         "salom", "assalomu alaykum", "assalom", "privet",
         "hi", "hello", "qalay", "qalesiz", "qalaysiz",
