@@ -51,6 +51,11 @@ def search_youtube(query: str, limit: int = 10) -> list[dict]:
         "extract_flat": True,
         "skip_download": True,
         "default_search": f"ytsearch{limit}",
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "web"]
+            }
+        },
     }
     if os.path.exists("cookies.txt"):
         ydl_opts["cookiefile"] = "cookies.txt"
@@ -87,6 +92,11 @@ def download_audio(video_id: str) -> tuple[str, str, str]:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "web"]
+            }
+        },
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
@@ -113,7 +123,7 @@ async def cmd_start(message: types.Message):
     text = (
         f"🎶 <b>Assalomu alaykum, {user_name}!</b>\n\n"
         f"✨ Eng tezkor va zamonaviy musiqa botiga xush kelibsiz!\n"
-        f"Mengа shunchaki <b>qo'shiq nomi</b> yoki <b>ijrochi ismini</b> yozing — "
+        f"Menga shunchaki <b>qo'shiq nomi</b> yoki <b>ijrochi ismini</b> yozing — "
         f"men sizga bir zumda topib beraman! 🚀\n\n"
         f"👑 <b>Bot egasi:</b> Muhammadamin\n"
         f"🎧 <i>Musiqa olamidan zavq oling!</i>"
@@ -163,7 +173,7 @@ async def cb_back_start(callback: types.CallbackQuery):
     text = (
         f"🎶 <b>Assalomu alaykum, {user_name}!</b>\n\n"
         f"✨ Eng tezkor va zamonaviy musiqa botiga xush kelibsiz!\n"
-        f"Mengа shunchaki <b>qo'shiq nomi</b> yoki <b>ijrochi ismini</b> yozing — "
+        f"Menga shunchaki <b>qo'shiq nomi</b> yoki <b>ijrochi ismini</b> yozing — "
         f"men sizga bir zumda topib beraman! 🚀\n\n"
         f"👑 <b>Bot egasi:</b> Muhammadamin\n"
         f"🎧 <i>Musiqa olamidan zavq oling!</i>"
