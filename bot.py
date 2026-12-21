@@ -2,14 +2,14 @@ import asyncio
 import logging
 import os
 import uuid
-import aiohttp  # ✅ YANGILANDI: Cobalt API ga so'rov yuborish uchun qo'shildi
+import aiohttp
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
     FSInputFile,
-    BufferedInputFile,  # ✅ YANGILANDI: MP3 ni diskka saqlamasdan to'g'ridan-to'g'ri yuborish uchun
+    BufferedInputFile,
 )
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -22,12 +22,8 @@ PORT = int(os.getenv("PORT", 8080))
 BANNER_PATH = "banner.png"
 COOKIES_PATH = "cookies.txt"
 
-# ✅ YANGILANDI: Ochiq Cobalt API serverlari ro'yxati (biri ishlamasa, keyingisiga o'tadi)
-COBALT_INSTANCES = [
-    "https://api.cobalt.tools",
-    "https://cobalt-api.kwiatekmini.com",
-    "https://api.cobalt.canine.tools",
-]
+# ✅ YANGILANDI: Faqat ishlaydigan asosiy Cobalt API qoldirildi (yopiq domenlar olib tashlandi)
+COBALT_API_URL = "https://api.cobalt.tools/"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -38,7 +34,6 @@ bot = Bot(
 )
 dp = Dispatcher()
 
-# Qidiruv natijalarini vaqtincha saqlash
 SEARCH_CACHE = {}
 
 
@@ -82,7 +77,7 @@ def get_start_text(user_name: str) -> str:
 
 
 def search_youtube(query: str, limit: int = 10) -> list[dict]:
-    """YouTube'dan qo'shiqlarni tezkor qidirish (qidiruv yt-dlp da qoldi)."""
+    """YouTube'dan qo'shiqlarni tezkor qidirish."""
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
@@ -118,7 +113,7 @@ def search_youtube(query: str, limit: int = 10) -> list[dict]:
     return results
 
 
-# ✅ YANGILANDI: Eski yt-dlp download_audio() o'rniga Cobalt API orqali yuklash funksiyasi
+# ✅ YANGILANDI: Bitta toza Cobalt API so'rovi + 400 xatosining aniq sababini logga chiqarish
 async def download_audio_cobalt(video_id: str) -> bytes:
     """YouTube videosini Cobalt API orqali MP3 formatida yuklab olish."""
     youtube_url = f"https://www.youtube.com/watch?v={video_id}"
@@ -131,39 +126,31 @@ async def download_audio_cobalt(video_id: str) -> bytes:
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
     }
 
     timeout = aiohttp.ClientTimeout(total=30)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        last_error = None
-        for base_url in COBALT_INSTANCES:
-            try:
-                logger.info(f"Cobalt orqali yuklanmoqda: {base_url}")
-                async with session.post(f"{base_url}/", json=payload, headers=headers) as resp:
-                    if resp.status != 200:
-                        last_error = f"{base_url} status {resp.status}"
-                        logger.warning(last_error)
-                        continue
-                    data = await resp.json()
-                    dl_url = data.get("url")
-                    if not dl_url:
-                        last_error = f"{base_url} javobida url yo'q: {data}"
-                        logger.warning(last_error)
-                        continue
+        logger.info(f"Cobalt orqali yuklanmoqda: {COBALT_API_URL}")
+        async with session.post(COBALT_API_URL, json=payload, headers=headers) as resp:
+            if resp.status != 200:
+                err_text = await resp.text()
+                logger.error(f"Cobalt status {resp.status} | Javob: {err_text}")
+                raise RuntimeError(f"Cobalt status {resp.status}: {err_text[:150]}")
 
-                # Tayyor MP3 faylni yuklab olish
-                async with session.get(dl_url) as file_resp:
-                    file_resp.raise_for_status()
-                    mp3_bytes = await file_resp.read()
-                    if len(mp3_bytes) > 5000:
-                        logger.info(f"✅ Cobalt muvaffaqiyatli yukladi ({len(mp3_bytes)} bayt)")
-                        return mp3_bytes
-            except Exception as e:
-                last_error = str(e)
-                logger.warning(f"Cobalt xatosi ({base_url}): {e}")
-                continue
+            data = await resp.json()
+            dl_url = data.get("url")
+            if not dl_url:
+                logger.error(f"Cobalt javobida url yo'q: {data}")
+                raise RuntimeError(f"Cobalt javobida url yo'q: {str(data)[:150]}")
 
-    raise RuntimeError(f"Barcha Cobalt serverlari band yoki xato berdi: {last_error}")
+        async with session.get(dl_url) as file_resp:
+            file_resp.raise_for_status()
+            mp3_bytes = await file_resp.read()
+            if len(mp3_bytes) < 5000:
+                raise RuntimeError("Yuklangan fayl juda kichik (MP3 emas).")
+            logger.info(f"✅ Cobalt yukladi: {len(mp3_bytes)} bayt")
+            return mp3_bytes
 
 
 # ==================== HANDLERLAR ====================
@@ -198,7 +185,7 @@ async def cb_about(callback: types.CallbackQuery):
     text = (
         "🌟 <b>Musiqa Bot haqida:</b>\n\n"
         "⚡ Qidiruv: YouTube (yt-dlp)\n"
-        "🚀 Yuklash: <b>Cobalt API (192kbps MP3)</b>\n"  # ✅ YANGILANDI: Ma'lumot matni yangilandi
+        "🚀 Yuklash: <b>Cobalt API (192kbps MP3)</b>\n"
         f"🔐 Cookies holati: <b>{cookies_status}</b>\n"
         "🔥 24/7 uzluksiz ishlash\n"
         "━━━━━━━━━━━━━━━━━━\n"
@@ -345,7 +332,6 @@ async def cb_download(callback: types.CallbackQuery):
         f"⬇️ <b>«{selected['title'][:45]}»</b> yuklanmoqda... 🎧✨"
     )
 
-    # ✅ YANGILANDI: Endi faylni Cobalt API yuklab, BufferedInputFile orqali yuboradi
     try:
         mp3_bytes = await download_audio_cobalt(video_id)
         bot_username = (await bot.get_me()).username
@@ -365,8 +351,9 @@ async def cb_download(callback: types.CallbackQuery):
         await wait_msg.delete()
     except Exception as e:
         logger.error(f"Yuklash xatosi (Cobalt): {e}")
+        # ✅ YANGILANDI: Xato sababi endi Telegram'da ham qisqa ko'rinadi
         await wait_msg.edit_text(
-            "😔 Ushbu qo'shiqni yuklab bo'lmadi. Birozdan so'ng qayta urinib ko'ring!"
+            f"😔 Yuklab bo'lmadi.\n<code>{str(e)[:150]}</code>"
         )
 
 
@@ -393,7 +380,7 @@ async def main():
         logger.warning("⚠️ cookies.txt topilmadi!")
     await start_web_server()
     await bot.delete_webhook(drop_pending_updates=True)
-    logger.info("Bot polling rejimida ishga tushdi (Cobalt API rejimi)...")
+    logger.info("Bot polling rejimida ishga tushdi (Cobalt API)...")
     await dp.start_polling(bot)
 
 
